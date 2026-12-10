@@ -21,7 +21,11 @@
 set -o pipefail
 
 # Konstanten
-readonly API_ENDPOINT="https://api.hetzner.cloud/v1"
+readonly API_ENDPOINT="${HETZNER_API_ENDPOINT:-https://api.hetzner.cloud/v1}"
+# Timeouts für alle curl-Aufrufe (Sekunden)
+readonly CURL_TIMEOUTS=(--connect-timeout 5 --max-time 15)
+# Pause vor dem einmaligen Retry bei HTTP 429/5xx
+readonly RETRY_DELAY=2
 readonly SCRIPT_NAME="$(basename "$0")"
 
 # Globale Variablen
@@ -67,48 +71,71 @@ log() {
 }
 
 # Hilfsfunktion für API-Aufrufe
+# Rückgabe: 0 = 2xx (Body auf stdout), 4 = HTTP 404 (nur wenn allow_404=true),
+#           1 = Fehler
 api_call() {
     local method="$1"
     local endpoint="$2"
     local data="$3"
+    local allow_404="${4:-false}"
     
     local curl_args=(
         -s
+        "${CURL_TIMEOUTS[@]}"
         -X "$method"
         -H "Authorization: Bearer ${auth_api_token}"
         -H "Content-Type: application/json"
+        -w $'\n%{http_code}'
     )
     
+    log DEBUG "API-Anfrage: $method $endpoint"
     if [[ -n "$data" ]]; then
-        curl_args+=(-d "$data")
-        log DEBUG "API-Anfrage: $method $endpoint"
         # Überprüfe ob JSON valide ist
         if ! echo "$data" | jq . &>/dev/null; then
             log ERROR "Ungültige JSON-Payload: $data"
             return 1
         fi
+        curl_args+=(-d "$data")
         log DEBUG "Payload (formatted): $(echo "$data" | jq -c .)"
     fi
     
-    local response
-    response=$(curl "${curl_args[@]}" "${API_ENDPOINT}${endpoint}")
+    local attempt raw http_code body
+    for attempt in 1 2; do
+        raw=$(curl "${curl_args[@]}" "${API_ENDPOINT}${endpoint}")
+        local curl_rc=$?
+        if [[ $curl_rc -ne 0 ]]; then
+            log ERROR "API-Aufruf fehlgeschlagen (curl Exit $curl_rc): $method $endpoint"
+            return 1
+        fi
+        
+        http_code="${raw##*$'\n'}"
+        body="${raw%$'\n'*}"
+        
+        # Bei 429 und 5xx: ein Retry nach kurzer Pause
+        if [[ $attempt -eq 1 && ( "$http_code" == "429" || "$http_code" == 5?? ) ]]; then
+            log WARN "HTTP $http_code bei $method $endpoint, neuer Versuch in ${RETRY_DELAY}s"
+            sleep "$RETRY_DELAY"
+            continue
+        fi
+        break
+    done
     
-    if [[ $? -ne 0 ]]; then
-        log ERROR "API-Aufruf fehlgeschlagen: $method $endpoint"
-        return 1
+    log DEBUG "API-Antwort (HTTP $http_code): $body"
+    
+    if [[ "$http_code" == 2?? ]]; then
+        echo "$body"
+        return 0
     fi
     
-    log DEBUG "API-Antwort: $response"
-    
-    # Überprüfe auf Fehler in der API-Antwort
-    if echo "$response" | jq -e '.error' &>/dev/null; then
-        local error_msg=$(echo "$response" | jq -r '.error.message // .error' 2>/dev/null)
-        log ERROR "API-Fehler: $error_msg"
-        return 1
+    if [[ "$http_code" == "404" && "$allow_404" == "true" ]]; then
+        return 4
     fi
     
-    echo "$response"
-    return 0
+    local error_info
+    error_info=$(echo "$body" | jq -r '.error | "\(.code // "?"): \(.message // "?")"' 2>/dev/null)
+    [[ -z "$error_info" ]] && error_info="${body:0:200}"
+    log ERROR "API-Fehler: HTTP $http_code, $error_info ($method $endpoint)"
+    return 1
 }
 
 # Validiere IPv4 (Oktette 0-255, keine führenden Nullen)
@@ -127,11 +154,11 @@ get_public_ipv4() {
     local ipv4
 
     # Methode 1: ipify (IPv4 erzwungen)
-    ipv4=$(curl -s -4 "https://api.ipify.org?format=text" 2>/dev/null | tr -d '[:space:]')
+    ipv4=$(curl -s "${CURL_TIMEOUTS[@]}" -4 "https://api.ipify.org?format=text" 2>/dev/null | tr -d '[:space:]')
 
     if ! is_valid_ipv4 "$ipv4"; then
         # Methode 2: icanhazip (IPv4 erzwungen)
-        ipv4=$(curl -s -4 "https://icanhazip.com" 2>/dev/null | tr -d '[:space:]')
+        ipv4=$(curl -s "${CURL_TIMEOUTS[@]}" -4 "https://icanhazip.com" 2>/dev/null | tr -d '[:space:]')
     fi
 
     if ! is_valid_ipv4 "$ipv4"; then
@@ -147,11 +174,11 @@ get_public_ipv6() {
     local ipv6
 
     # Methode 1: IPv6-spezifischer Service
-    ipv6=$(curl -s -6 "https://api6.ipify.org?format=text" 2>/dev/null | tr -d '[:space:]')
+    ipv6=$(curl -s "${CURL_TIMEOUTS[@]}" -6 "https://api6.ipify.org?format=text" 2>/dev/null | tr -d '[:space:]')
 
     if ! is_valid_ipv6 "$ipv6"; then
         # Methode 2: Alternative
-        ipv6=$(curl -s -6 "https://icanhazip.com" 2>/dev/null | tr -d '[:space:]')
+        ipv6=$(curl -s "${CURL_TIMEOUTS[@]}" -6 "https://icanhazip.com" 2>/dev/null | tr -d '[:space:]')
     fi
 
     if ! is_valid_ipv6 "$ipv6"; then
@@ -332,6 +359,28 @@ EOF
     api_call PUT "/zones/$zone_id/rrsets/$record_name/$record_type" "$payload" > /dev/null || return 1
 }
 
+# Verhindere überlappende Läufe pro Zone+Record (benötigt flock, sonst nur Warnung)
+acquire_lock() {
+    if ! command -v flock &>/dev/null; then
+        log WARN "flock nicht verfügbar, laufe ohne Lock"
+        return 0
+    fi
+    
+    local key="${zone_id:-$zone_name}_${record_name}_${record_type}"
+    key="${key//[^A-Za-z0-9._-]/_}"
+    local lock_file="${XDG_RUNTIME_DIR:-/tmp}/hetzner-dyndns-${key}.lock"
+    
+    if ! { exec 9>"$lock_file"; } 2>/dev/null; then
+        log WARN "Lockfile $lock_file nicht schreibbar, laufe ohne Lock"
+        return 0
+    fi
+    
+    if ! flock -n 9; then
+        log INFO "Anderer Lauf für $record_name ($record_type) aktiv, überspringe"
+        exit 0
+    fi
+}
+
 # Zeige Hilfe
 show_help() {
     cat <<EOF
@@ -362,6 +411,7 @@ ${YELLOW}UMGEBUNGSVARIABLEN:${NC}
   HETZNER_RECORD_TYPE       Record-Type (default: A)
   HETZNER_IP_OVERRIDE       Feste IP verwenden statt Web-Ermittlung (optional)
   HETZNER_VERBOSE           Verbose-Modus (true/false)
+  HETZNER_API_ENDPOINT      API-Basis-URL überschreiben (z.B. für Tests)
   NO_COLOR                  Deaktiviert Farben (auch wenn Terminal)
 
 ${YELLOW}BEISPIELE:${NC}
@@ -419,6 +469,8 @@ main() {
     if [[ -n "$zone_id" && -n "$zone_name" ]]; then
         log WARN "Sowohl Zone-ID als auch Zone-Name angegeben, verwende Zone-ID"
     fi
+    
+    acquire_lock
     
     # Bestimme Zone-ID
     if [[ -z "$zone_id" ]]; then
