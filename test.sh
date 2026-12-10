@@ -310,6 +310,206 @@ test_help_flag() {
 }
 
 ################################################################################
+# Mock-API Tests (lokaler Stub, kein Netzwerk/Token nötig, benötigt python3)
+################################################################################
+
+MOCK_DIR=""
+MOCK_PID=""
+
+write_mock_server() {
+    cat > "$MOCK_DIR/mock.py" <<'PYEOF'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+scenario, logfile, portfile = sys.argv[1:4]
+hits = {"rrset_get": 0}
+
+def rrset(values, ttl):
+    return {"rrset": {"name": "dyn", "type": "A", "ttl": ttl,
+                      "records": [{"value": v} for v in values]}}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def handle_any(self, method):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n).decode() if n else ""
+        with open(logfile, "a") as f:
+            f.write("%s %s %s\n" % (method, self.path, body))
+        path = self.path
+        err404 = {"error": {"code": "not_found", "message": "not found"}}
+        if scenario == "zone404" and path.startswith("/zones"):
+            return self.send(404, err404)
+        if path.startswith("/zones?name="):
+            return self.send(200, {"zones": [{"id": 1, "name": "example.com"}]})
+        if path == "/zones/1":
+            return self.send(200, {"zone": {"id": 1}})
+        if path.startswith("/actions/"):
+            if scenario == "action_error":
+                return self.send(200, {"action": {"id": 7, "status": "error",
+                    "error": {"code": "action_failed", "message": "boom"}}})
+            return self.send(200, {"action": {"id": 7, "status": "success", "error": None}})
+        if path == "/zones/1/rrsets/dyn/A" and method == "GET":
+            hits["rrset_get"] += 1
+            if scenario == "server_error":
+                return self.send(500, {"error": {"code": "server_error", "message": "oops"}})
+            if scenario == "retry429" and hits["rrset_get"] == 1:
+                return self.send(429, {"error": {"code": "rate_limit_exceeded", "message": "slow down"}})
+            if scenario == "create":
+                return self.send(404, err404)
+            if scenario == "nochange":
+                return self.send(200, rrset(["192.0.2.1"], 60))
+            if scenario == "multi":
+                return self.send(200, rrset(["192.0.2.1", "192.0.2.99"], 60))
+            if scenario == "ttl":
+                return self.send(200, rrset(["192.0.2.50"], 300))
+            return self.send(200, rrset(["192.0.2.50"], 60))
+        if method == "POST" and path.startswith("/zones/1/rrsets"):
+            return self.send(201, {"action": {"id": 7, "status": "running"}})
+        return self.send(404, err404)
+    def do_GET(self): self.handle_any("GET")
+    def do_POST(self): self.handle_any("POST")
+    def do_PUT(self): self.handle_any("PUT")
+    def do_DELETE(self): self.handle_any("DELETE")
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+open(portfile, "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PYEOF
+}
+
+# run_mock <scenario> [extra dyndns args...]  -> setzt MOCK_OUT, MOCK_RC, Log in $MOCK_DIR/req.log
+run_mock() {
+    local scenario="$1"; shift
+    rm -f "$MOCK_DIR/req.log" "$MOCK_DIR/port"
+    : > "$MOCK_DIR/req.log"
+    python3 "$MOCK_DIR/mock.py" "$scenario" "$MOCK_DIR/req.log" "$MOCK_DIR/port" &
+    MOCK_PID=$!
+    local i
+    for i in $(seq 1 100); do [[ -s "$MOCK_DIR/port" ]] && break; sleep 0.1; done
+    MOCK_OUT=$(NO_COLOR=1 HETZNER_API_ENDPOINT="http://127.0.0.1:$(cat "$MOCK_DIR/port")" \
+        HETZNER_AUTH_API_TOKEN="dummy-token" HETZNER_IP_OVERRIDE="192.0.2.1" \
+        ./dyndns.sh "$@" 2>&1)
+    MOCK_RC=$?
+    kill "$MOCK_PID" 2>/dev/null
+    wait "$MOCK_PID" 2>/dev/null
+}
+
+mock_log_has() { grep -qE "$1" "$MOCK_DIR/req.log"; }
+
+test_mock_api() {
+    test_header "Mock-API: Create, Update, No-Change, Fehlerfälle"
+
+    if ! command -v python3 &> /dev/null; then
+        test_skip "python3 nicht verfügbar, Mock-Tests übersprungen"
+        return 0
+    fi
+
+    MOCK_DIR=$(mktemp -d)
+    write_mock_server
+
+    # Create (404 -> POST /rrsets)
+    run_mock create -Z example.com -n dyn
+    if [[ $MOCK_RC -eq 0 ]] && mock_log_has '^POST /zones/1/rrsets \{.*"name":"dyn".*"192.0.2.1"'; then
+        test_pass "Create: Record fehlt (404) -> POST /rrsets, Exit 0"
+    else
+        test_fail "Create fehlerhaft (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # Update in place
+    run_mock update -Z example.com -n dyn
+    if [[ $MOCK_RC -eq 0 ]] && mock_log_has '^POST /zones/1/rrsets/dyn/A/actions/set_records \{"records":\[\{"value":"192.0.2.1"\}\]\}' \
+        && ! mock_log_has '^DELETE|^PUT' && ! mock_log_has 'change_ttl'; then
+        test_pass "Update: set_records, kein DELETE/PUT, keine TTL-Änderung bei gleicher TTL"
+    else
+        test_fail "Update fehlerhaft (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # Update mit geänderter TTL
+    run_mock ttl -Z example.com -n dyn
+    if [[ $MOCK_RC -eq 0 ]] && mock_log_has 'actions/set_records' && mock_log_has 'actions/change_ttl \{"ttl":60\}'; then
+        test_pass "Update: change_ttl nur bei abweichender TTL"
+    else
+        test_fail "TTL-Update fehlerhaft (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # No change
+    run_mock nochange -Z example.com -n dyn
+    if [[ $MOCK_RC -eq 0 ]] && echo "$MOCK_OUT" | grep -q "keine Aktualisierung" && ! mock_log_has '^(POST|PUT|DELETE)'; then
+        test_pass "No-Change: keine schreibenden Requests, Exit 0"
+    else
+        test_fail "No-Change fehlerhaft (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # Mehrere Records -> auf einen Wert setzen
+    run_mock multi -Z example.com -n dyn
+    if [[ $MOCK_RC -eq 0 ]] && echo "$MOCK_OUT" | grep -q "WARN" && mock_log_has 'actions/set_records'; then
+        test_pass "Multi-Record: Warnung und set_records auf einen Wert"
+    else
+        test_fail "Multi-Record fehlerhaft (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # 429 -> ein Retry, dann Erfolg
+    run_mock retry429 -Z example.com -n dyn
+    if [[ $MOCK_RC -eq 0 ]] && [[ $(grep -c '^GET /zones/1/rrsets/dyn/A' "$MOCK_DIR/req.log") -eq 2 ]]; then
+        test_pass "HTTP 429: ein Retry, danach Erfolg"
+    else
+        test_fail "429-Retry fehlerhaft (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # 5xx -> ein Retry, dann Fehler (und kein Create-Versuch)
+    run_mock server_error -Z example.com -n dyn
+    if [[ $MOCK_RC -ne 0 ]] && [[ $(grep -c '^GET /zones/1/rrsets/dyn/A' "$MOCK_DIR/req.log") -eq 2 ]] \
+        && ! mock_log_has '^POST' && echo "$MOCK_OUT" | grep -q "HTTP 500"; then
+        test_pass "HTTP 5xx: ein Retry, dann Fehler-Exit, kein versehentliches Create"
+    else
+        test_fail "5xx-Verhalten fehlerhaft (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # Action endet mit error
+    run_mock action_error -Z example.com -n dyn
+    if [[ $MOCK_RC -ne 0 ]] && echo "$MOCK_OUT" | grep -q "action_failed"; then
+        test_pass "Action-Fehler führt zu Fehler-Exit"
+    else
+        test_fail "Action-Fehler nicht erkannt (rc=$MOCK_RC): $MOCK_OUT"
+    fi
+
+    # Ungültige Zone
+    run_mock zone404 -z 999 -n dyn
+    if [[ $MOCK_RC -ne 0 ]]; then
+        test_pass "Ungültige Zone: Fehler-Exit"
+    else
+        test_fail "Ungültige Zone ergab Exit 0"
+    fi
+
+    # Ungültige TTL
+    run_mock update -Z example.com -n dyn -t abc
+    if [[ $MOCK_RC -ne 0 ]]; then
+        test_pass "Ungültige TTL: Fehler-Exit"
+    else
+        test_fail "Ungültige TTL ergab Exit 0"
+    fi
+
+    # Ungültiger IP-Override (scheitert vor jedem API-Zugriff)
+    local out
+    out=$(NO_COLOR=1 HETZNER_AUTH_API_TOKEN="dummy-token" HETZNER_IP_OVERRIDE="999.1.1.1" \
+        HETZNER_API_ENDPOINT="http://127.0.0.1:1" ./dyndns.sh -z 1 -n dyn 2>&1)
+    if [[ $? -ne 0 ]]; then
+        test_pass "Ungültiger HETZNER_IP_OVERRIDE: Fehler-Exit"
+    else
+        test_fail "Ungültiger IP-Override ergab Exit 0: $out"
+    fi
+
+    rm -rf "$MOCK_DIR"
+}
+
+################################################################################
 # Performance Tests
 ################################################################################
 
@@ -367,6 +567,7 @@ EOF
     test_readme
     test_no_token_error
     test_help_flag
+    test_mock_api
     test_execution_time
     
     # Zeige Zusammenfassung
