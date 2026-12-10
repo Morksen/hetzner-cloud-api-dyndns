@@ -155,6 +155,8 @@ export HETZNER_RECORD_NAME="dyn"                    # required
 export HETZNER_RECORD_TTL="120"                     # optional, default: 60
 export HETZNER_RECORD_TYPE="A"                      # optional, default: A
 export HETZNER_VERBOSE="true"                       # optional, for debug output
+export HETZNER_IP_OVERRIDE="203.0.113.42"           # optional, skip web IP lookup (e.g. IP from router)
+export HETZNER_API_ENDPOINT="http://127.0.0.1:8080" # optional, override API base URL (tests)
 export NO_COLOR="1"                                 # optional, disable colors
 ```
 
@@ -224,13 +226,15 @@ The script follows this logical flow:
    - If zone name provided: look up zone ID via API
    - If zone ID provided: validate it exists and is accessible
 4. **IP Detection**: Fetch current public IP (IPv4 or IPv6 based on record type)
-5. **DNS Record Lookup**: Search for existing DNS record in the zone
+5. **DNS Record Lookup**: Query the RRSet directly (`GET /zones/{id}/rrsets/{name}/{type}`); 404 means "does not exist"
 6. **Comparison**: Compare current public IP with DNS record value
 7. **Update Logic**:
    - If record doesn't exist: create new record
    - If IP matches: skip update (intelligent!)
-   - If IP differs: update record with new IP
-8. **Verification**: Confirm changes were applied successfully
+   - If IP differs: replace the records in place (`set_records`), the record is never deleted
+8. **Verification**: Wait for the asynchronous API action to finish (`success`/`error`, max 30s)
+
+Overlapping runs (e.g. slow cron) are serialized per zone+record via `flock` (lock file in `$XDG_RUNTIME_DIR` or `/tmp`). Without `flock` (e.g. macOS) the script runs without lock and logs a warning.
 
 ### Detailed Component Descriptions
 
@@ -357,6 +361,9 @@ The script compares the current public IP with the value stored in DNS:
 The script includes multiple fallback mechanisms:
 
 - Multiple IP detection services (if one fails, try next)
+- All `curl` calls use `--connect-timeout 5 --max-time 15`
+- HTTP status is evaluated; HTTP 429 and 5xx are retried once after a short pause, then the script fails with status and `error.code`/`error.message` in the log
+- A failed lookup (anything but 404) aborts the run and never triggers a blind create
 - Detailed error messages indicating exact point of failure
 - Exit codes indicate success (0) or failure (1+)
 
@@ -379,11 +386,10 @@ The script correctly formats API requests according to Hetzner DNS API v1 specif
 }
 ```
 
-**Updating a Record (PUT):**
+**Updating a Record (`POST .../rrsets/{name}/{type}/actions/set_records`):**
 
 ```json
 {
-  "ttl": 120,
   "records": [
     {
       "value": "203.0.113.42"
@@ -392,11 +398,15 @@ The script correctly formats API requests according to Hetzner DNS API v1 specif
 }
 ```
 
+The TTL is changed separately (`POST .../actions/change_ttl`, body `{"ttl": 120}`) and only when the current TTL differs from the configured one during an IP update. Both calls return an action which the script polls via `GET /actions/{id}` until it is `success` or `error`.
+
+`PUT /zones/{id}/rrsets/{name}/{type}` is not used: according to the API reference it only changes labels.
+
 **Key Points:**
 
 - `records` is always an array (even with single IP)
 - For A/AAAA: `value` is the IP address
-- `ttl` is per-record (not per-request)
+- `ttl` is per-RRSet (not per-request)
 - Field ordering doesn't matter for API
 
 ## Cron Integration
@@ -540,9 +550,11 @@ The script utilizes the following Hetzner DNS API v1 endpoints:
 | ------ | ---------------------------------- | ------------------------ | -------------------------------- |
 | GET    | `/zones`                           | List all zones           | Authorization header only        |
 | GET    | `/zones/{id_or_name}`              | Get zone details         | Zone ID or name in URL           |
-| GET    | `/zones/{id}/rrsets`               | List all records in zone | Zone ID in URL                   |
+| GET    | `/zones/{id}/rrsets/{name}/{type}` | Get one record (404 = missing) | Zone/name/type in URL      |
 | POST   | `/zones/{id}/rrsets`               | Create new record        | Zone ID in URL, JSON body        |
-| PUT    | `/zones/{id}/rrsets/{name}/{type}` | Update existing record   | Zone/name/type in URL, JSON body |
+| POST   | `/zones/{id}/rrsets/{name}/{type}/actions/set_records` | Replace records in place | JSON body        |
+| POST   | `/zones/{id}/rrsets/{name}/{type}/actions/change_ttl`  | Change TTL (only if different) | JSON body  |
+| GET    | `/actions/{id}`                    | Poll async action        | Action ID in URL                 |
 
 All endpoints require:
 
@@ -556,29 +568,28 @@ The script queries multiple external services for resilience:
 
 **IPv4 Services:**
 
-- **Primary**: Hetzner DNS Check (https://dns.hetzner.com/api/checks)
-- **Secondary**: icanhazip.com (https://icanhazip.com/)
-- **Tertiary**: ipify.org (https://api.ipify.org?format=text)
+- **Primary**: ipify.org (https://api.ipify.org?format=text, IPv4 forced)
+- **Secondary**: icanhazip.com (https://icanhazip.com/, IPv4 forced)
+
+The legacy Hetzner DNS API (`dns.hetzner.com`) was shut down and is no longer used. Set `HETZNER_IP_OVERRIDE` to skip the lookup entirely. IPv4 addresses are validated strictly (octets 0-255).
 
 **IPv6 Services:**
 
 - **Primary**: ipify.org v6 (https://api6.ipify.org?format=text)
 - **Secondary**: icanhazip.com (https://icanhazip.com/ - IPv6)
 
-Each request includes a timeout of 5 seconds. If one service fails, the script tries the next one.
+Each request has a connect timeout of 5 seconds and a total timeout of 15 seconds. If one service fails, the script tries the next one.
 
 ### Record Management
 
 #### Searching Logic
 
 ```
-1. Fetch all RRsets for zone via GET /zones/{id}/rrsets
-2. Parse JSON response
-3. Find RRset matching:
-   - name == requested_name (exact match)
-   - type == requested_type (A or AAAA)
-4. If found: return current value
-   If not found: return NOT_FOUND
+1. GET /zones/{id}/rrsets/{name}/{type}
+2. HTTP 200: parse the RRSet and return the current value
+   HTTP 404: return NOT_FOUND
+   anything else: abort with error (no create attempt)
+3. If the RRSet holds several records: warn and set it to exactly one value
 ```
 
 #### Creating vs Updating
@@ -588,7 +599,9 @@ IF record_not_found THEN
   POST /zones/{id}/rrsets with full record data
 ELSE
   IF current_ip != dns_ip THEN
-    PUT /zones/{id}/rrsets/{name}/{type} with new value
+    POST /zones/{id}/rrsets/{name}/{type}/actions/set_records (in place, no DELETE)
+    POST .../actions/change_ttl only if the TTL differs
+    poll GET /actions/{id} until success/error
   ELSE
     Log "IP unchanged, skipping update"
   END IF
@@ -950,6 +963,18 @@ GPL-3.0
 - [Hetzner Community Forum](https://community.hetzner.com/)
 
 ## Changelog
+
+### Version 2.1.0 (2026-12-10)
+
+- 🐛 Records are updated in place via `set_records` instead of an invalid `PUT`; no delete, so no NXDOMAIN window
+- 🐛 Direct RRSet lookup instead of the paginated list (large zones no longer cause duplicate creates)
+- 🐛 Lookup errors abort the run instead of being treated as "record missing"
+- ✨ HTTP status handling, one retry on 429/5xx, `curl` timeouts (`--connect-timeout 5 --max-time 15`)
+- ✨ Async actions are awaited (max 30s)
+- ✨ Optional `flock` lock per zone+record against overlapping runs
+- ✨ Optional `HETZNER_IP_OVERRIDE`; strict IPv4 validation
+- 🗑️ Removed dead IP check via the shut-down legacy `dns.hetzner.com` API
+- 🔧 JSON payloads built with `jq`, zone names URL-encoded, `test.sh` included in the release ZIP, mock API tests
 
 ### Version 2.0 (2026-02-05)
 
