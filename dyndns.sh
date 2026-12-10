@@ -26,6 +26,9 @@ readonly API_ENDPOINT="${HETZNER_API_ENDPOINT:-https://api.hetzner.cloud/v1}"
 readonly CURL_TIMEOUTS=(--connect-timeout 5 --max-time 15)
 # Pause vor dem einmaligen Retry bei HTTP 429/5xx
 readonly RETRY_DELAY=2
+# Obergrenze und Intervall beim Warten auf asynchrone Actions (Sekunden)
+readonly ACTION_TIMEOUT=30
+readonly ACTION_POLL_INTERVAL=1
 readonly SCRIPT_NAME="$(basename "$0")"
 
 # Globale Variablen
@@ -222,6 +225,13 @@ get_current_ip() {
     esac
 }
 
+# URL-Encoding für Pfad-/Query-Werte ("@" für den Zone-Apex bleibt erhalten)
+urlencode() {
+    local encoded
+    encoded=$(jq -rn --arg n "$1" '$n|@uri')
+    echo "${encoded//%40/@}"
+}
+
 # Finde Zone-ID anhand Zone-Name
 get_zone_id_by_name() {
     local name="$1"
@@ -229,7 +239,7 @@ get_zone_id_by_name() {
     log DEBUG "Suche Zone-ID für Zone: $name"
     
     local response
-    response=$(api_call GET "/zones?name=$name") || return 1
+    response=$(api_call GET "/zones?name=$(urlencode "$name")") || return 1
     
     local found_id
     found_id=$(echo "$response" | jq -r '.zones[0].id' 2>/dev/null)
@@ -249,7 +259,7 @@ validate_zone_id() {
     log DEBUG "Validiere Zone-ID: $zone_id"
     
     local response
-    response=$(api_call GET "/zones/$zone_id") || return 1
+    response=$(api_call GET "/zones/$(urlencode "$zone_id")") || return 1
     
     # Überprüfe ob die Zone-Struktur vorhanden ist
     if echo "$response" | jq -e '.zone' &>/dev/null 2>&1; then
@@ -262,16 +272,8 @@ validate_zone_id() {
     return 1
 }
 
-# Hole alle Records für eine Zone
-get_zone_records() {
-    local zone_id="$1"
-    
-    log DEBUG "Hole Records für Zone: $zone_id"
-    
-    api_call GET "/zones/$zone_id/rrsets" || return 1
-}
-
-# Suche einen spezifischen Record
+# Hole einen spezifischen RRSet direkt (GET /zones/{id}/rrsets/{name}/{type})
+# Rückgabe: 0 = gefunden (RRSet-JSON auf stdout), 1 = existiert nicht (404), 2 = Fehler
 find_record() {
     local zone_id="$1"
     local record_name="$2"
@@ -279,20 +281,18 @@ find_record() {
     
     log DEBUG "Suche Record: name=$record_name, type=$record_type"
     
-    local response
-    response=$(get_zone_records "$zone_id") || return 1
+    local response rc
+    response=$(api_call GET "/zones/$(urlencode "$zone_id")/rrsets/$(urlencode "$record_name")/$record_type" "" true)
+    rc=$?
     
-    # Suche nach dem passenden Record (nur mit dem Namen ohne FQDN)
-    local rrset
-    rrset=$(echo "$response" | jq --arg name "$record_name" --arg type "$record_type" \
-        '.rrsets[] | select(.name == $name and .type == $type)' 2>/dev/null)
-    
-    if [[ -z "$rrset" ]]; then
+    if [[ $rc -eq 4 ]]; then
         log DEBUG "Record nicht gefunden: $record_name ($record_type)"
         return 1
+    elif [[ $rc -ne 0 ]]; then
+        return 2
     fi
     
-    echo "$rrset"
+    echo "$response" | jq -c '.rrset'
 }
 
 # Extrahiere aktuelle IP aus einem Record
@@ -301,6 +301,47 @@ extract_record_value() {
     
     # Der Wert eines Records ist ein Array von Records
     echo "$rrset" | jq -r '.records[0].value' 2>/dev/null
+}
+
+# Anzahl der Records im RRSet
+count_record_values() {
+    echo "$1" | jq -r '.records | length' 2>/dev/null
+}
+
+# Warte bis eine Action abgeschlossen ist (success/error), mit Obergrenze
+wait_for_action() {
+    local response="$1"
+    local action_id
+    action_id=$(echo "$response" | jq -r '.action.id // empty' 2>/dev/null)
+    
+    if [[ -z "$action_id" ]]; then
+        log DEBUG "Keine Action in der Antwort, nichts abzuwarten"
+        return 0
+    fi
+    
+    local waited=0 status action
+    while true; do
+        action=$(api_call GET "/actions/$action_id") || return 1
+        status=$(echo "$action" | jq -r '.action.status' 2>/dev/null)
+        
+        case "$status" in
+            success)
+                log DEBUG "Action $action_id erfolgreich"
+                return 0
+                ;;
+            error)
+                log ERROR "Action $action_id fehlgeschlagen: $(echo "$action" | jq -r '.action.error | "\(.code): \(.message)"' 2>/dev/null)"
+                return 1
+                ;;
+        esac
+        
+        if [[ $waited -ge $ACTION_TIMEOUT ]]; then
+            log ERROR "Action $action_id nicht innerhalb von ${ACTION_TIMEOUT}s abgeschlossen (Status: $status)"
+            return 1
+        fi
+        sleep "$ACTION_POLL_INTERVAL"
+        waited=$((waited + ACTION_POLL_INTERVAL))
+    done
 }
 
 # Erstelle einen neuen Record
@@ -313,50 +354,42 @@ create_record() {
     
     log INFO "Erstelle neuen Record: $record_name ($record_type) = $record_value"
     
-    local payload=$(cat <<EOF
-{
-  "name": "$record_name",
-  "type": "$record_type",
-  "ttl": $ttl,
-  "records": [
-    {
-      "value": "$record_value"
-    }
-  ]
-}
-EOF
-)
+    local payload
+    payload=$(jq -nc --arg name "$record_name" --arg type "$record_type" \
+        --arg value "$record_value" --argjson ttl "$ttl" \
+        '{name: $name, type: $type, ttl: $ttl, records: [{value: $value}]}') || return 1
     
-    log DEBUG "Payload (formatted): $(echo "$payload" | jq -c .)"
-    
-    api_call POST "/zones/$zone_id/rrsets" "$payload" > /dev/null || return 1
+    local response
+    response=$(api_call POST "/zones/$(urlencode "$zone_id")/rrsets" "$payload") || return 1
+    wait_for_action "$response"
 }
 
-# Aktualisiere einen bestehenden Record
+# Ersetze die Records eines bestehenden RRSets atomar (set_records),
+# kein DELETE -> keine NXDOMAIN-Lücke
 update_record() {
     local zone_id="$1"
     local record_name="$2"
     local record_type="$3"
     local record_value="$4"
     local ttl="$5"
+    local current_ttl="$6"
     
     log INFO "Aktualisiere Record: $record_name ($record_type) = $record_value"
     
-    local payload=$(cat <<EOF
-{
-  "records": [
-    {
-      "value": "$record_value"
-    }
-  ],
-  "ttl": $ttl
-}
-EOF
-)
+    local base="/zones/$(urlencode "$zone_id")/rrsets/$(urlencode "$record_name")/$record_type/actions"
+    local payload response
     
-    log DEBUG "Payload (formatted): $(echo "$payload" | jq -c .)"
+    payload=$(jq -nc --arg value "$record_value" '{records: [{value: $value}]}') || return 1
+    response=$(api_call POST "$base/set_records" "$payload") || return 1
+    wait_for_action "$response" || return 1
     
-    api_call PUT "/zones/$zone_id/rrsets/$record_name/$record_type" "$payload" > /dev/null || return 1
+    # TTL nur ändern, wenn sie sich tatsächlich unterscheidet
+    if [[ "$current_ttl" != "$ttl" ]]; then
+        log INFO "TTL ändert sich: $current_ttl -> $ttl"
+        payload=$(jq -nc --argjson ttl "$ttl" '{ttl: $ttl}') || return 1
+        response=$(api_call POST "$base/change_ttl" "$payload") || return 1
+        wait_for_action "$response" || return 1
+    fi
 }
 
 # Verhindere überlappende Läufe pro Zone+Record (benötigt flock, sonst nur Warnung)
@@ -470,6 +503,11 @@ main() {
         log WARN "Sowohl Zone-ID als auch Zone-Name angegeben, verwende Zone-ID"
     fi
     
+    if ! [[ "$record_ttl" =~ ^[0-9]+$ ]]; then
+        log ERROR "TTL muss eine ganze Zahl sein: $record_ttl"
+        exit 1
+    fi
+    
     acquire_lock
     
     # Bestimme Zone-ID
@@ -501,23 +539,32 @@ main() {
     log INFO "Aktuelle IP: $current_ip"
     
     # Suche bestehenden Record
-    local existing_record
+    local existing_record find_rc
     existing_record=$(find_record "$zone_id" "$record_name" "$record_type")
+    find_rc=$?
     
-    if [[ -n "$existing_record" ]]; then
+    if [[ $find_rc -eq 2 ]]; then
+        log ERROR "Konnte Record nicht abfragen"
+        exit 1
+    elif [[ $find_rc -eq 0 ]]; then
         # Record existiert, überprüfe ob Update nötig ist
-        local existing_ip
+        local existing_ip existing_count existing_ttl
         existing_ip=$(extract_record_value "$existing_record")
+        existing_count=$(count_record_values "$existing_record")
+        existing_ttl=$(echo "$existing_record" | jq -r '.ttl // "null"' 2>/dev/null)
         
         log INFO "Bestehender Record gefunden: $record_name ($record_type) = $existing_ip"
         
-        if [[ "$existing_ip" == "$current_ip" ]]; then
+        if [[ "$existing_count" -gt 1 ]]; then
+            log WARN "RRSet hat $existing_count Records, wird auf genau einen Wert gesetzt: $current_ip"
+        elif [[ "$existing_ip" == "$current_ip" ]]; then
             log INFO "IP-Adresse hat sich nicht geändert, keine Aktualisierung nötig"
             exit 0
+        else
+            log INFO "IP-Adresse hat sich geändert: $existing_ip -> $current_ip"
         fi
         
-        log INFO "IP-Adresse hat sich geändert: $existing_ip -> $current_ip"
-        update_record "$zone_id" "$record_name" "$record_type" "$current_ip" "$record_ttl" || {
+        update_record "$zone_id" "$record_name" "$record_type" "$current_ip" "$record_ttl" "$existing_ttl" || {
             log ERROR "Konnte Record nicht aktualisieren"
             exit 1
         }
