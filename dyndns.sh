@@ -27,8 +27,8 @@ readonly CURL_TIMEOUTS=(--connect-timeout 5 --max-time 15)
 # Pause vor dem einmaligen Retry bei HTTP 429/5xx
 readonly RETRY_DELAY=2
 # Obergrenze und Intervall beim Warten auf asynchrone Actions (Sekunden)
-readonly ACTION_TIMEOUT=30
-readonly ACTION_POLL_INTERVAL=1
+readonly ACTION_TIMEOUT=60
+readonly ACTION_POLL_INTERVAL=2
 readonly SCRIPT_NAME="$(basename "$0")"
 
 # Globale Variablen
@@ -67,7 +67,7 @@ log() {
             ;;
         DEBUG)
             if [[ "$verbose" == "true" ]]; then
-                echo -e "${BLUE}[${timestamp}] DEBUG: ${message}${NC}"
+                echo -e "${BLUE}[${timestamp}] DEBUG: ${message}${NC}" >&2
             fi
             ;;
     esac

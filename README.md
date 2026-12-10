@@ -232,7 +232,7 @@ The script follows this logical flow:
    - If record doesn't exist: create new record
    - If IP matches: skip update (intelligent!)
    - If IP differs: replace the records in place (`set_records`), the record is never deleted
-8. **Verification**: Wait for the asynchronous API action to finish (`success`/`error`, max 30s)
+8. **Verification**: Wait for the asynchronous API action to finish (`success`/`error`, max 60s)
 
 Overlapping runs (e.g. slow cron) are serialized per zone+record via `flock` (lock file in `$XDG_RUNTIME_DIR` or `/tmp`). Without `flock` (e.g. macOS) the script runs without lock and logs a warning.
 
@@ -970,7 +970,7 @@ GPL-3.0
 - 🐛 Direct RRSet lookup instead of the paginated list (large zones no longer cause duplicate creates)
 - 🐛 Lookup errors abort the run instead of being treated as "record missing"
 - ✨ HTTP status handling, one retry on 429/5xx, `curl` timeouts (`--connect-timeout 5 --max-time 15`)
-- ✨ Async actions are awaited (max 30s)
+- ✨ Async actions are awaited (max 60s)
 - ✨ Optional `flock` lock per zone+record against overlapping runs
 - ✨ Optional `HETZNER_IP_OVERRIDE`; strict IPv4 validation
 - 🗑️ Removed dead IP check via the shut-down legacy `dns.hetzner.com` API
