@@ -13,6 +13,7 @@
 # - HETZNER_RECORD_NAME
 # - HETZNER_RECORD_TTL (default: 60)
 # - HETZNER_RECORD_TYPE (default: A)
+# - HETZNER_IP_OVERRIDE (optional: feste IP statt Web-Ermittlung)
 #
 # API Dokumentation: https://docs.hetzner.cloud/reference/cloud#tag/zones
 ################################################################################
@@ -110,55 +111,75 @@ api_call() {
     return 0
 }
 
+# Validiere IPv4 (Oktette 0-255, keine führenden Nullen)
+is_valid_ipv4() {
+    local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+    [[ "$1" =~ ^${octet}\.${octet}\.${octet}\.${octet}$ ]]
+}
+
+# Validiere IPv6 (grobe Prüfung)
+is_valid_ipv6() {
+    [[ "$1" == *:* ]] && [[ "$1" =~ ^[0-9a-fA-F:]+$ ]]
+}
+
 # Hole die öffentliche IPv4-Adresse
 get_public_ipv4() {
-    # Versuche mehrere DNS-Query-Services
     local ipv4
-    
-    # Methode 1: DNS über Hetzner
-    ipv4=$(curl -s "https://dns.hetzner.com/api/v1/dns/check?domain=example.com" 2>/dev/null | grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' | head -1)
-    
-    if [[ -z "$ipv4" ]]; then
-        # Methode 2: Verwende einen öffentlichen Service
-        ipv4=$(curl -s "https://api.ipify.org?format=text" 2>/dev/null)
+
+    # Methode 1: ipify (IPv4 erzwungen)
+    ipv4=$(curl -s -4 "https://api.ipify.org?format=text" 2>/dev/null | tr -d '[:space:]')
+
+    if ! is_valid_ipv4 "$ipv4"; then
+        # Methode 2: icanhazip (IPv4 erzwungen)
+        ipv4=$(curl -s -4 "https://icanhazip.com" 2>/dev/null | tr -d '[:space:]')
     fi
-    
-    if [[ -z "$ipv4" ]]; then
-        # Methode 3: Alternative
-        ipv4=$(curl -s "https://icanhazip.com" 2>/dev/null | tr -d '[:space:]')
-    fi
-    
-    if [[ -z "$ipv4" ]] || ! [[ "$ipv4" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+
+    if ! is_valid_ipv4 "$ipv4"; then
         log ERROR "Konnte öffentliche IPv4 nicht ermitteln"
         return 1
     fi
-    
+
     echo "$ipv4"
 }
 
 # Hole die öffentliche IPv6-Adresse
 get_public_ipv6() {
     local ipv6
-    
+
     # Methode 1: IPv6-spezifischer Service
-    ipv6=$(curl -s -6 "https://api6.ipify.org?format=text" 2>/dev/null)
-    
-    if [[ -z "$ipv6" ]]; then
+    ipv6=$(curl -s -6 "https://api6.ipify.org?format=text" 2>/dev/null | tr -d '[:space:]')
+
+    if ! is_valid_ipv6 "$ipv6"; then
         # Methode 2: Alternative
         ipv6=$(curl -s -6 "https://icanhazip.com" 2>/dev/null | tr -d '[:space:]')
     fi
-    
-    if [[ -z "$ipv6" ]] || ! [[ "$ipv6" =~ ^[0-9a-fA-F:]+$ ]]; then
+
+    if ! is_valid_ipv6 "$ipv6"; then
         log ERROR "Konnte öffentliche IPv6 nicht ermitteln"
         return 1
     fi
-    
+
     echo "$ipv6"
 }
 
 # Ermittle die aktuelle öffentliche IP basierend auf Record-Type
 get_current_ip() {
     local type="$1"
+    
+    # Optionaler Override (z.B. IP vom Router), überspringt die Web-Dienste
+    if [[ -n "${HETZNER_IP_OVERRIDE:-}" ]]; then
+        local override="$HETZNER_IP_OVERRIDE"
+        case "$type" in
+            A)    is_valid_ipv4 "$override" ;;
+            AAAA) is_valid_ipv6 "$override" ;;
+            *)    false ;;
+        esac || {
+            log ERROR "HETZNER_IP_OVERRIDE ist keine gültige $type-Adresse: $override"
+            return 1
+        }
+        echo "$override"
+        return 0
+    fi
     
     case "$type" in
         A)
@@ -339,6 +360,7 @@ ${YELLOW}UMGEBUNGSVARIABLEN:${NC}
   HETZNER_RECORD_NAME       Record-Name
   HETZNER_RECORD_TTL        TTL (default: 60)
   HETZNER_RECORD_TYPE       Record-Type (default: A)
+  HETZNER_IP_OVERRIDE       Feste IP verwenden statt Web-Ermittlung (optional)
   HETZNER_VERBOSE           Verbose-Modus (true/false)
   NO_COLOR                  Deaktiviert Farben (auch wenn Terminal)
 
