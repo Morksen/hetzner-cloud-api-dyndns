@@ -303,11 +303,8 @@ The first successful response is used. This ensures reliability even if one serv
 Input:  Zone ID, record name, record type (A or AAAA)
 Output: Record object or "NOT_FOUND"
 Flow:
-  1. Fetch all RRsets (resource record sets) for zone
-  2. Filter for exact name match
-  3. Filter for exact type match
-  4. Extract record details
-  5. Return first match or indicate not found
+  1. GET /zones/{id}/rrsets/{name}/{type}
+  2. HTTP 200: return the RRSet, HTTP 404: indicate not found, anything else: abort
 ```
 
 **Record Creation (`create_record()`):**
@@ -328,10 +325,9 @@ Flow:
 Input:  Zone ID, name, type, IP value, TTL
 Output: Success message or error
 Flow:
-  1. Prepare JSON payload: {records[{value}], ttl}
-  2. PUT to /zones/{id}/rrsets/{name}/{type}
-  3. API updates existing record
-  4. Verify update was successful
+  1. POST to /zones/{id}/rrsets/{name}/{type}/actions/set_records with {records[{value}]}
+  2. Wait for the asynchronous action to finish
+  3. If the TTL differs: POST .../actions/change_ttl and wait again
 ```
 
 ### Intelligence Features
