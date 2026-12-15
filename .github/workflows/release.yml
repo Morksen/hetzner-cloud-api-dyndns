@@ -22,6 +22,7 @@ jobs:
           mkdir -p hetzner-dyndns-${VERSION}
           cp dyndns.sh hetzner-dyndns-${VERSION}/
           cp config-examples.sh hetzner-dyndns-${VERSION}/
+          cp test.sh hetzner-dyndns-${VERSION}/
           cp README.md hetzner-dyndns-${VERSION}/
           cp LICENSE hetzner-dyndns-${VERSION}/
           zip -r hetzner-dyndns-${VERSION}.zip hetzner-dyndns-${VERSION}
